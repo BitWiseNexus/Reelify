@@ -1,0 +1,40 @@
+whisper:
+  model_size: base        # tiny | base | small | medium | large-v3
+  device: cpu             # cpu | cuda
+  compute_type: int8      # int8 | float16 | float32
+
+llm:
+  provider: gemini        # gemini | groq
+  model_gemini: gemini-2.0-flash
+  model_groq: llama-3.1-8b-instant
+  max_segments: 5
+  min_duration: 30        # seconds
+  max_duration: 90        # seconds
+  transcript_word_limit: 4000
+
+face_tracking:
+  ema_alpha: 0.2          # smoothing factor (0=no smoothing, 1=no tracking)
+  model: yolov8n.pt       # auto-downloaded on first run
+  confidence_threshold: 0.5
+  fallback_to_center: true
+
+captions:
+  font: Arial             # must be available on system
+  font_size: 65
+  words_per_group: 3      # words displayed together at once
+  highlight_color: "#FFD700"   # gold — current word
+  text_color: "#FFFFFF"        # white — other words
+  stroke_color: "#000000"
+  stroke_width: 3
+  position_y_ratio: 0.75       # caption Y position as fraction of height
+  shadow_offset: [3, 3]
+  shadow_color: "#000000"
+
+output:
+  format: mp4
+  video_codec: libx264
+  audio_codec: aac
+  fps: 30
+  width: 1080
+  height: 1920
+  crf: 23               # FFmpeg quality (lower = better, 18-28 typical)
