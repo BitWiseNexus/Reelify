@@ -24,6 +24,7 @@ class GeminiClient:
         log.info(f"Gemini client ready: [bold]{model}[/bold]")
 
     def generate(self, prompt: str) -> str:
+        import re
         from google.genai.errors import ClientError
 
         max_retries = 3
@@ -35,9 +36,10 @@ class GeminiClient:
                 )
                 return response.text
             except ClientError as e:
-                if e.status_code == 429:
-                    # Extract retry delay from error message if present
-                    import re
+                # google-genai stores HTTP code as .code; fall back to string scan
+                http_code = getattr(e, "code", None) or getattr(e, "status_code", None)
+                is_429 = http_code == 429 or "429" in str(e)
+                if is_429:
                     match = re.search(r"retry in (\d+)", str(e))
                     wait = int(match.group(1)) + 2 if match else 15 * (attempt + 1)
                     if attempt < max_retries - 1:
@@ -49,14 +51,14 @@ class GeminiClient:
                     else:
                         raise QuotaExhaustedError(
                             f"Gemini quota exhausted after {max_retries} retries. "
-                            "Try --provider groq or wait for quota reset."
+                            "Falling back to Groq automatically."
                         ) from e
                 else:
                     raise
 
 
 class GroqClient:
-    def __init__(self, model: str = "llama-3.1-8b-instant"):
+    def __init__(self, model: str = "llama-3.3-70b-versatile"):
         from groq import Groq
         api_key = os.getenv("GROQ_API_KEY")
         if not api_key or api_key == "your_groq_api_key_here":

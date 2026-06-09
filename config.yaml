@@ -6,7 +6,7 @@ whisper:
 llm:
   provider: gemini        # gemini | groq
   model_gemini: gemini-2.0-flash
-  model_groq: llama-3.1-8b-instant
+  model_groq: llama-3.3-70b-versatile
   max_segments: 5
   min_duration: 30        # seconds
   max_duration: 90        # seconds

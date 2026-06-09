@@ -129,14 +129,17 @@ def _build_timestamped_text(words: list[dict], marker_every: int = 30) -> str:
 
 
 def _parse_segments(raw: str, total_duration: float) -> list[dict]:
-    """Extract and validate JSON array from LLM response."""
+    """Extract, validate, and enforce duration rules on the LLM JSON response."""
+    c_llm = cfg("llm")
+    min_dur = float(c_llm.get("min_duration", 30))
+    max_dur = float(c_llm.get("max_duration", 90))
+
     # Strip markdown code fences if present
     raw = re.sub(r"```(?:json)?", "", raw).strip()
 
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        # Try to extract first [...] block
         match = re.search(r"\[.*\]", raw, re.DOTALL)
         if not match:
             raise ValueError(f"LLM returned unparseable response:\n{raw[:500]}")
@@ -146,17 +149,42 @@ def _parse_segments(raw: str, total_duration: float) -> list[dict]:
     for i, seg in enumerate(data):
         start = float(seg.get("start", 0))
         end = float(seg.get("end", 0))
+
         if end <= start:
-            log.warning(f"Segment {i} has invalid range ({start}–{end}), skipping.")
+            log.warning(f"Segment {i}: invalid range ({start:.1f}s–{end:.1f}s), skipping.")
             continue
+
+        duration = end - start
+
+        # Reject segments shorter than minimum — LLM didn't follow instructions
+        if duration < min_dur:
+            log.warning(
+                f"Segment {i} '{seg.get('title', '')}': duration {duration:.1f}s < "
+                f"min {min_dur}s. Extending end to {start + min_dur:.1f}s."
+            )
+            end = min(start + min_dur, total_duration)
+            duration = end - start
+
+        # Clamp segments that overshoot the video
         if end > total_duration + 5:
-            log.warning(f"Segment {i} end ({end}s) exceeds video duration, clamping.")
+            log.warning(f"Segment {i} end ({end:.1f}s) exceeds video duration, clamping.")
             end = total_duration
+            duration = end - start
+
+        # Trim segments longer than maximum
+        if duration > max_dur:
+            end = start + max_dur
+            duration = max_dur
+
+        if duration <= 0:
+            log.warning(f"Segment {i}: zero duration after clamping, skipping.")
+            continue
+
         validated.append({
             "index": i,
-            "start": start,
-            "end": end,
-            "duration": round(end - start, 2),
+            "start": round(start, 2),
+            "end": round(end, 2),
+            "duration": round(duration, 2),
             "title": seg.get("title", f"Clip {i+1}"),
             "reason": seg.get("reason", ""),
             "score": float(seg.get("score", 5.0)),
