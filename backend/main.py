@@ -202,13 +202,13 @@ def info():
     groq_key = bool(os.getenv("GROQ_API_KEY", "").strip().replace("your_groq_api_key_here", ""))
 
     status = {
-        "ffmpeg": "✓" if ffmpeg_ok else "✗ (install FFmpeg and add to PATH)",
-        "yt-dlp": "✓" if ytdlp_ok else "✗ (pip install yt-dlp)",
-        "GEMINI_API_KEY": "✓ set" if gemini_key else "✗ not set",
-        "GROQ_API_KEY": "✓ set" if groq_key else "✗ not set",
+        "ffmpeg": "ok" if ffmpeg_ok else "MISSING (install FFmpeg and add to PATH)",
+        "yt-dlp": "ok" if ytdlp_ok else "MISSING (pip install yt-dlp)",
+        "GEMINI_API_KEY": "ok - set" if gemini_key else "MISSING - not set",
+        "GROQ_API_KEY": "ok - set" if groq_key else "MISSING - not set",
     }
     for k, v in status.items():
-        color = "green" if "✓" in v else "red"
+        color = "green" if v.startswith("ok") else "red"
         console.print(f"  [{color}]{v}[/{color}]  {k}")
 
 
