@@ -1,22 +1,19 @@
 """
-Animated word-level caption renderer using MoviePy.
+Animated word-level caption renderer.
 
-Strategy:
-- Group words into small chunks (N words each).
-- For each chunk, highlight the "current" word in accent color.
-- Overlay each chunk as a TextClip at the appropriate timestamp.
-- Composite all clips onto the cropped video.
+Uses Pillow for pixel-accurate text layout instead of MoviePy TextClip,
+which only supports estimated character widths and can't align the gold
+highlight word correctly. Each caption frame is a transparent RGBA image
+composited onto the video via MoviePy ImageClip.
 """
 
 import os
 import sys
 from pathlib import Path
 
-from moviepy import (
-    VideoFileClip,
-    CompositeVideoClip,
-    TextClip,
-)
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from moviepy import VideoFileClip, CompositeVideoClip, ImageClip
 
 from src.utils.config import cfg
 from src.utils.file_manager import output_path
@@ -24,7 +21,6 @@ from src.utils.logger import get_logger
 
 log = get_logger(__name__)
 
-# System font search paths per platform
 _FONT_SEARCH_DIRS: list[Path] = []
 if sys.platform == "win32":
     _FONT_SEARCH_DIRS = [
@@ -47,36 +43,41 @@ else:
 def resolve_font(name: str) -> str:
     """
     Resolves a font name to an absolute .ttf/.otf path.
-    If `name` is already a valid path, return it as-is.
-    Otherwise, search system font directories for a matching file.
-    Falls back to the first .ttf found in search dirs.
+    Falls back to Arial Bold, then any available .ttf.
     """
-    # Already an absolute path
     p = Path(name)
     if p.is_absolute() and p.exists():
         return str(p)
 
-    # Common name → filename mappings for convenience
     _aliases = {
-        "arial": "arial.ttf",
+        "arial": "arialbd.ttf",        # use bold by default for captions
         "arial-bold": "arialbd.ttf",
         "arialbd": "arialbd.ttf",
         "impact": "impact.ttf",
         "helvetica": "Helvetica.ttf",
     }
-    filename = _aliases.get(name.lower(), name if name.endswith((".ttf", ".otf")) else name + ".ttf")
+    filename = _aliases.get(
+        name.lower(),
+        name if name.lower().endswith((".ttf", ".otf")) else name + ".ttf"
+    )
 
     for directory in _FONT_SEARCH_DIRS:
         candidate = directory / filename
         if candidate.exists():
             return str(candidate)
-        # Case-insensitive fallback
         if directory.exists():
             for f in directory.iterdir():
                 if f.name.lower() == filename.lower():
                     return str(f)
 
-    # Last resort: any .ttf in the first existing search dir
+    # Fallback: Arial Bold, then any ttf
+    for fallback in ("arialbd.ttf", "arial.ttf"):
+        for directory in _FONT_SEARCH_DIRS:
+            candidate = directory / fallback
+            if candidate.exists():
+                log.warning(f"Font '{name}' not found; using {fallback}")
+                return str(candidate)
+
     for directory in _FONT_SEARCH_DIRS:
         if directory.exists():
             for f in directory.glob("*.ttf"):
@@ -85,28 +86,28 @@ def resolve_font(name: str) -> str:
 
     raise FileNotFoundError(
         f"Font '{name}' could not be resolved. "
-        f"Set captions.font in config.yaml to a full .ttf path."
+        "Set captions.font in config.yaml to a full .ttf path."
     )
 
 
 def render_captions(cropped_path: Path, segment: dict, index: int) -> Path:
     """
-    Overlays word-level captions on cropped_path.
-    segment must have a "words" list with {word, start, end} entries
-    where times are relative to the original video.
-    Returns path to final reel mp4 in output/.
+    Overlays animated word-level captions on cropped_path.
+    Returns path to the final reel mp4 in output/.
     """
     c = cfg("captions")
     c_out = cfg("output")
 
-    # Resolve font name → absolute system path once
     font_path = resolve_font(c["font"])
     log.info(f"Using font: [dim]{font_path}[/dim]")
+
+    # Load PIL font once — used for all caption frames
+    pil_font = ImageFont.truetype(font_path, c["font_size"])
 
     seg_start = segment["start"]
     words = segment.get("words", [])
 
-    # Convert absolute timestamps → relative to clip start
+    # Convert absolute timestamps to clip-relative
     rel_words = [
         {
             "word": w["word"],
@@ -117,15 +118,12 @@ def render_captions(cropped_path: Path, segment: dict, index: int) -> Path:
         if w["word"].strip()
     ]
 
-    log.info(
-        f"Rendering captions for clip {index} "
-        f"({len(rel_words)} words)…"
-    )
+    log.info(f"Rendering captions for clip {index} ({len(rel_words)} words)...")
 
     video = VideoFileClip(str(cropped_path))
     clip_duration = video.duration
 
-    caption_clips = _build_caption_clips(rel_words, clip_duration, c, c_out, font_path)
+    caption_clips = _build_caption_clips(rel_words, clip_duration, c, c_out, pil_font)
 
     if caption_clips:
         final = CompositeVideoClip([video] + caption_clips)
@@ -141,7 +139,7 @@ def render_captions(cropped_path: Path, segment: dict, index: int) -> Path:
         audio_codec=c_out["audio_codec"],
         fps=c_out["fps"],
         preset="fast",
-        logger=None,   # suppress moviepy progress bar (we use Rich)
+        logger=None,
     )
 
     video.close()
@@ -156,12 +154,12 @@ def _build_caption_clips(
     clip_duration: float,
     c: dict,
     c_out: dict,
-    font_path: str,
+    pil_font: ImageFont.FreeTypeFont,
 ) -> list:
     """
-    Returns a list of positioned TextClip objects to composite onto the video.
-    Groups words in chunks of `words_per_group`; within each chunk every word
-    is highlighted in sequence for its individual timestamp window.
+    Builds one ImageClip per word-activation window.
+    Each clip is a transparent RGBA frame with the active word in gold
+    and the rest of the group in white — rendered at exact pixel positions.
     """
     n = c["words_per_group"]
     frame_w = c_out["width"]
@@ -173,109 +171,109 @@ def _build_caption_clips(
 
     for group in groups:
         group_start = group[0]["start"]
-        group_end = group[-1]["end"]
-
-        if group_end > clip_duration:
-            group_end = clip_duration
         if group_start >= clip_duration:
             break
 
         for active_idx, active_word in enumerate(group):
             word_start = active_word["start"]
-            word_end = active_word["end"]
+            word_end = min(active_word["end"], clip_duration)
 
-            if word_end > clip_duration:
-                word_end = clip_duration
             if word_start >= clip_duration:
                 break
 
-            # Render full group in white, then overlay the active word in gold.
-            # MoviePy TextClip doesn't support inline per-word color markup,
-            # so we composite two clips: one white background line + one gold active word.
             duration = word_end - word_start
             if duration <= 0:
                 continue
 
-            # Full group text in white (background layer)
-            bg_text = " ".join(w["word"].upper() for w in group)
-            txt_bg = _make_text_clip(
-                bg_text,
-                font_path,
-                c["font_size"],
+            # Build RGBA caption image with Pillow
+            frame_arr = _make_caption_frame(
+                group,
+                active_idx,
+                pil_font,
                 c["text_color"],
-                c["stroke_color"],
-                c["stroke_width"],
-                duration,
-                frame_w,
-            ).with_start(word_start).with_position(("center", y_pos))
-
-            # Active word only in highlight color (overlay layer)
-            txt_fg = _make_text_clip(
-                active_word["word"].upper(),
-                font_path,
-                c["font_size"],
                 c["highlight_color"],
                 c["stroke_color"],
-                c["stroke_width"],
-                duration,
+                int(c["stroke_width"]),
                 frame_w,
             )
-            fg_x = _word_x_offset(group, active_idx, c["font_size"], frame_w)
-            txt_fg = txt_fg.with_start(word_start).with_position((fg_x, y_pos))
 
-            clips.extend([txt_bg, txt_fg])
+            # Split RGBA → RGB clip + float mask for MoviePy compositing
+            rgb = frame_arr[:, :, :3]
+            alpha = frame_arr[:, :, 3].astype(float) / 255.0
+
+            cap = ImageClip(rgb, duration=duration)
+            mask = ImageClip(alpha, duration=duration, is_mask=True)
+            cap = (
+                cap.with_mask(mask)
+                .with_start(word_start)
+                .with_position((0, y_pos))
+            )
+            clips.append(cap)
 
     return clips
 
 
-def _make_text_clip(
-    text: str,
-    font_path: str,
-    font_size: int,
-    color: str,
-    stroke_color: str,
-    stroke_width: int,
-    duration: float,
-    frame_w: int,
-) -> TextClip:
-    return TextClip(
-        text=text,
-        font=font_path,
-        font_size=font_size,
-        color=color,
-        stroke_color=stroke_color,
-        stroke_width=stroke_width,
-        method="caption",
-        size=(frame_w - 80, None),
-        text_align="center",
-        duration=duration,
-    )
-
-
-def _word_x_offset(
+def _make_caption_frame(
     group: list[dict],
     active_idx: int,
-    font_size: int,
+    font: ImageFont.FreeTypeFont,
+    text_color: str,
+    highlight_color: str,
+    stroke_color: str,
+    stroke_width: int,
     frame_w: int,
-) -> int | str:
+) -> np.ndarray:
     """
-    Approximates horizontal center of the active word within the group line.
-    Falls back to "center" if approximation is rough.
-    Because MoviePy TextClip width is hard to compute without rendering,
-    we use a character-width estimate.
+    Renders a word group as a transparent RGBA numpy array.
+    Active word is drawn in highlight_color; others in text_color.
+    Uses Pillow's built-in stroke rendering for precise outlines.
     """
-    char_w = font_size * 0.55  # rough average for uppercase letters
-    words_before = [g["word"] for g in group[:active_idx]]
-    prefix_len = sum(len(w) + 1 for w in words_before)  # +1 for space
-    full_len = sum(len(g["word"]) + 1 for g in group) - 1
+    words_text = [w["word"].upper() for w in group]
 
-    # Center of full text line
-    line_x = (frame_w - full_len * char_w) / 2
-    word_x = line_x + prefix_len * char_w
-    # Center the active word clip on word_x
-    return int(word_x)
+    # Measure each word's pixel width (with stroke expansion)
+    space_w = _measure_w(" ", font, stroke_width)
+    word_widths = [_measure_w(w, font, stroke_width) for w in words_text]
+    total_w = sum(word_widths) + space_w * max(0, len(words_text) - 1)
+
+    # Image height: font metrics + stroke + vertical padding
+    ascent, descent = font.getmetrics()
+    img_h = ascent + descent + stroke_width * 2 + 20
+
+    # Full-width transparent canvas so MoviePy doesn't shift it
+    img = Image.new("RGBA", (frame_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Center the word group horizontally
+    x = max(40, (frame_w - total_w) // 2)
+    y = stroke_width + 10
+
+    stroke_c = _hex_rgba(stroke_color)
+
+    for i, (word, w) in enumerate(zip(words_text, word_widths)):
+        fill_c = _hex_rgba(highlight_color if i == active_idx else text_color)
+        draw.text(
+            (x, y),
+            word,
+            font=font,
+            fill=fill_c,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_c,
+        )
+        x += w + space_w
+
+    return np.array(img)
+
+
+def _measure_w(text: str, font: ImageFont.FreeTypeFont, stroke_width: int = 0) -> int:
+    """Returns the pixel width of text including stroke expansion."""
+    bbox = font.getbbox(text, stroke_width=stroke_width)
+    return bbox[2] - bbox[0]
+
+
+def _hex_rgba(hex_color: str, alpha: int = 255) -> tuple:
+    h = hex_color.lstrip("#")
+    return tuple(int(h[i:i+2], 16) for i in (0, 2, 4)) + (alpha,)
 
 
 def _chunk_words(words: list[dict], n: int) -> list[list[dict]]:
-    """Split word list into groups of n."""
-    return [words[i : i + n] for i in range(0, len(words), n)]
+    return [words[i: i + n] for i in range(0, len(words), n)]
